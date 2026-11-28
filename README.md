@@ -1,5 +1,7 @@
 # commit-bgm
 
+> 中文说明：[README.zh-CN.md](README.zh-CN.md)
+
 Plays a victory fanfare when `git commit` succeeds and a sad trombone when it fails.
 
 8-bit clips, 1.8 seconds at most, 30% volume by default, played asynchronously — commits are never slowed down and never fail because of sound.
