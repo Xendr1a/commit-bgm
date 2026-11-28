@@ -5,6 +5,7 @@
 #   ./install.sh --uninstall     remove it, restoring the original bytes
 #   ./install.sh --hook          install .git/hooks/post-commit in the current repo
 #   ./install.sh --hook --uninstall
+#   ./install.sh --sound-pack D  use fanfare.* / sad-trombone.* from directory D
 #   ./install.sh --doctor        report the player, volume and sound files
 #
 # Environment:
@@ -24,6 +25,7 @@ MARK_START='# >>> commit-bgm >>>'
 MARK_END='# <<< commit-bgm <<<'
 HOOK_MARK='# commit-bgm hook (managed)'
 PREV_NAME='post-commit.pre-commit-bgm'
+PACK=
 
 die() {
 	printf 'install.sh: %s\n' "$*" >&2
@@ -34,11 +36,28 @@ say() {
 	printf '%s\n' "$*"
 }
 
+# Escapes text for a sed s|...|...| replacement.
+sed_escape() {
+	printf '%s' "$1" | sed 's/[\\&|]/\\&/g'
+}
+
+# Single-quoted shell literal, quotes escaped.
+shq() {
+	printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"
+}
+
 block() {
-	sed "s|@@HOME@@|$ROOT|g" <<'BLOCK'
+	if [ -n "$PACK" ]; then
+		_pack_line="export COMMIT_BGM_PACK=$(shq "$PACK")"
+	else
+		_pack_line='@@PACK_DROP@@'
+	fi
+	sed -e "s|@@HOME@@|$(sed_escape "$ROOT")|g" \
+		-e "s|@@PACK_LINE@@|$(sed_escape "$_pack_line")|g" <<'BLOCK' | sed '/^@@PACK_DROP@@$/d'
 # >>> commit-bgm >>>
 # Managed by commit-bgm. Remove with: @@HOME@@/install.sh --uninstall
 COMMIT_BGM_HOME=@@HOME@@
+@@PACK_LINE@@
 git() {
   emulate -L zsh
   local -i i=1 n=$#
@@ -65,9 +84,9 @@ git() {
     esac
   done
   if (( rc == 0 )); then
-    [[ -x $COMMIT_BGM_HOME/bin/commit-bgm ]] && "$COMMIT_BGM_HOME/bin/commit-bgm" play success >/dev/null 2>&1 &!
+    [[ -x $COMMIT_BGM_HOME/bin/commit-bgm ]] && "$COMMIT_BGM_HOME/bin/commit-bgm" play success >/dev/null &!
   else
-    [[ -x $COMMIT_BGM_HOME/bin/commit-bgm ]] && "$COMMIT_BGM_HOME/bin/commit-bgm" play failure >/dev/null 2>&1 &!
+    [[ -x $COMMIT_BGM_HOME/bin/commit-bgm ]] && "$COMMIT_BGM_HOME/bin/commit-bgm" play failure >/dev/null &!
   fi
   return rc
 }
@@ -123,6 +142,9 @@ install_zshrc() {
 
 	say "installed zsh wrapper in $ZSHRC"
 	say "  backup: $BACKUP"
+	if [ -n "$PACK" ]; then
+		say "  pack:   $PACK"
+	fi
 	say "  next:   exec zsh    (or open a new terminal)"
 }
 
@@ -180,6 +202,11 @@ install_hook() {
 		say "kept your existing hook as $prev (chained from the new one)"
 	fi
 
+	if [ -n "$PACK" ]; then
+		_play="COMMIT_BGM_PACK=$(shq "$PACK") \"$BGM\" play success"
+	else
+		_play="\"$BGM\" play success"
+	fi
 	cat >"$hook" <<EOF
 #!/bin/sh
 $HOOK_MARK. Uninstall: $ROOT/install.sh --hook --uninstall
@@ -188,12 +215,15 @@ if [ -x "\$(dirname -- "\$0")/$PREV_NAME" ]; then
 	"\$(dirname -- "\$0")/$PREV_NAME" "\$@" || rc=\$?
 fi
 if [ -x "$BGM" ]; then
-	"$BGM" play success >/dev/null 2>&1
+	$_play >/dev/null
 fi
 exit \$rc
 EOF
 	chmod +x -- "$hook"
 	say "installed hook $hook"
+	if [ -n "$PACK" ]; then
+		say "  pack:   $PACK"
+	fi
 	say "  success sound only (post-commit cannot see failures); use the zsh wrapper for both"
 }
 
@@ -228,6 +258,7 @@ install.sh — wire commit-bgm into your shell (default) or a repo's post-commit
   ./install.sh --uninstall     remove it, restoring the original bytes
   ./install.sh --hook          install .git/hooks/post-commit in the current repo
   ./install.sh --hook --uninstall
+  ./install.sh --sound-pack D  use fanfare.* / sad-trombone.* from directory D
   ./install.sh --doctor        report the player, volume and sound files
 
 Environment:
@@ -252,6 +283,12 @@ while [ $# -gt 0 ]; do
 		[ $# -ge 2 ] || die "--zshrc needs a path"
 		ZSHRC=$2
 		BACKUP=$ZSHRC.commit-bgm.bak
+		shift
+		;;
+	--sound-pack)
+		[ $# -ge 2 ] || die "--sound-pack needs a directory"
+		[ -d "$2" ] || die "sound pack directory not found: $2"
+		PACK=$(CDPATH= cd -- "$2" && pwd)
 		shift
 		;;
 	*) die "unknown argument: $1 (see --help)" ;;

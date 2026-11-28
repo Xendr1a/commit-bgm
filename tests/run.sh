@@ -208,12 +208,67 @@ check "doctor reports the missing player" contains "$TMP/doctor" 'no player foun
 check "doctor lists an install hint" contains "$TMP/doctor" 'pulseaudio-utils'
 export PATH=$real_path
 
-# --- 9. uninstall restores .zshrc byte for byte -----------------------------
+# --- 9. sound pack ----------------------------------------------------------
+
+section "sound pack"
+packA="$TMP/pack a" # both cues, path with a space
+mkdir -p "$packA"
+cp "$ROOT/sounds/fanfare.wav" "$packA/fanfare.wav"
+cp "$ROOT/sounds/sad-trombone.wav" "$packA/sad-trombone.wav"
+packB=$TMP/pack-b # success cue only
+mkdir -p "$packB"
+cp "$ROOT/sounds/fanfare.wav" "$packB/fanfare.wav"
+packC=$TMP/pack-c # ogg filenames only
+mkdir -p "$packC"
+cp "$ROOT/sounds/fanfare.wav" "$packC/fanfare.ogg"
+cp "$ROOT/sounds/sad-trombone.wav" "$packC/sad-trombone.ogg"
+
+"$INSTALL" --sound-pack "$packB" >/dev/null 2>&1
+check "pack persisted in the managed block" contains "$rcfile" "COMMIT_BGM_PACK='$packB'"
+: >"$LOG"
+zsh_git "$repo" commit --allow-empty -m pack-ok >/dev/null 2>&1
+check "custom fanfare selected" wait_for "$LOG" "$packB/fanfare.wav"
+check "built-in fanfare not used" missing "$LOG" "$ROOT/sounds/fanfare.wav"
+
+cat >"$repo/.git/hooks/pre-commit" <<'HOOK'
+#!/bin/sh
+exit 1
+HOOK
+chmod +x "$repo/.git/hooks/pre-commit"
+: >"$LOG"
+: >"$TMP/err"
+zsh_git "$repo" commit --allow-empty -m pack-fail >/dev/null 2>"$TMP/err"
+rc=$?
+check "failed commit with a pack still returns non-zero" test "$rc" -ne 0
+check "missing cue falls back to built-in" wait_for "$LOG" "$ROOT/sounds/sad-trombone.wav"
+check "fallback warning on stderr" wait_for "$TMP/err" 'using built-in sad-trombone.wav'
+rm -f "$repo/.git/hooks/pre-commit"
+
+"$INSTALL" --sound-pack "$packA" >/dev/null 2>&1
+: >"$LOG"
+zsh_git "$repo" commit --allow-empty -m pack-space >/dev/null 2>&1
+check "pack path with a space survives .zshrc" wait_for "$LOG" "$packA/fanfare.wav"
+
+"$INSTALL" --sound-pack "$packC" >/dev/null 2>&1
+: >"$LOG"
+zsh_git "$repo" commit --allow-empty -m pack-ogg >/dev/null 2>&1
+check ".ogg cue wins over built-in" wait_for "$LOG" "$packC/fanfare.ogg"
+
+: >"$LOG"
+"$BGM" --sound-pack "$packA" play failure >/dev/null 2>&1
+check "one-shot --sound-pack on the CLI" wait_for "$LOG" "$packA/sad-trombone.wav"
+
+COMMIT_BGM_PACK=$packB "$BGM" --doctor >"$TMP/doctor-pack" 2>&1
+check "doctor shows the pack file" contains "$TMP/doctor-pack" "$packB/fanfare.wav"
+check "doctor flags the missing cue" contains "$TMP/doctor-pack" 'sad-trombone.{wav,mp3,ogg} missing'
+
+# --- 10. uninstall restores .zshrc byte for byte ----------------------------
 
 section "uninstall"
 "$INSTALL" --uninstall >"$TMP/uninstall.out" 2>&1
 check "uninstall exits 0" test $? -eq 0
 check "zshrc restored byte for byte" same_bytes "$TMP/rc.orig" "$rcfile"
+check "pack variable removed with the block" missing "$rcfile" 'COMMIT_BGM_PACK'
 check "backup cleaned up" test ! -e "$rcfile.commit-bgm.bak"
 "$INSTALL" --uninstall >/dev/null 2>&1
 check "second uninstall is a no-op" same_bytes "$TMP/rc.orig" "$rcfile"
@@ -231,7 +286,7 @@ for variant in trailing empty; do
 	check "$variant rc restored byte for byte" same_bytes "$TMP/rc.$variant.orig" "$TMP/rc.$variant"
 done
 
-# --- 10. hook mode chains an existing hook ----------------------------------
+# --- 11. hook mode chains an existing hook ----------------------------------
 
 section "hook chain"
 repo3=$TMP/repo3

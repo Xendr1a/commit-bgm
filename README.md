@@ -35,7 +35,7 @@ git commit -m "默认音量仍然是 30%"
 ./install.sh --doctor
 ```
 
-它会告诉你：找到了哪个播放器（`paplay` → `pw-play` → `aplay` → `ffplay` 依次探测）、当前音量、两个 wav 是否在位、缺什么。一个播放器都没有时 commit 照常成功，只是没声音。
+它会告诉你：找到了哪个播放器（`paplay` → `pw-play` → `aplay` → `ffplay` 依次探测）、当前音量、实际生效的音效文件（含 `--sound-pack` 目录里缺哪个）、缺什么。一个播放器都没有时 commit 照常成功，只是没声音。
 
 只有 `aplay` 可用时，会用 `python3` 临时缩放一份 wav 来模拟音量；连 `python3` 都没有就按系统音量播放。
 
@@ -57,7 +57,7 @@ cd your-repo && /path/to/commit-bgm/install.sh --hook --uninstall
 
 ## 动了哪些文件
 
-- zsh 模式：在 `~/.zshrc` 末尾写一段受管区块（`# >>> commit-bgm >>>` 到 `# <<< commit-bgm <<<`），首次安装前把原文件备份为 `~/.zshrc.commit-bgm.bak`。重复安装是幂等的，不会叠加区块。
+- zsh 模式：在 `~/.zshrc` 末尾写一段受管区块（`# >>> commit-bgm >>>` 到 `# <<< commit-bgm <<<`），首次安装前把原文件备份为 `~/.zshrc.commit-bgm.bak`。重复安装是幂等的，不会叠加区块；用了 `--sound-pack` 时区块里多一行 `export COMMIT_BGM_PACK=...`，卸载时一并消失。
 - hook 模式：写 `<repo>/.git/hooks/post-commit`。已有 hook 会**改名为** `post-commit.pre-commit-bgm` 并由新 hook 链式调用，不覆盖、不丢内容。
 - 卸载：
 
@@ -81,11 +81,34 @@ python3 tools/gen-sounds.py     # 重新生成（确定性输出）
 
 44.1 kHz / 16-bit / 单声道，峰值 −1 dBFS。无第三方素材，无下载，无版权问题：音效以 CC0 1.0 贡献到公共领域，详见 [`sounds/CREDITS.md`](sounds/CREDITS.md)。
 
-想换自己的音效（自担版权责任）：
+## 自带音效（可选）
+
+想换成自己的音效，按固定名字丢进一个目录即可：
+
+```
+my-sounds/
+├── fanfare.wav          # 成功
+└── sad-trombone.ogg     # 失败
+```
+
+- 文件名固定为 `fanfare` / `sad-trombone`，扩展名支持 `.wav`、`.mp3`、`.ogg`（按这个顺序取第一个）。
+- 只放一个也可以：缺的那一侧回落到内置合成音，并在 commit 时向 stderr 打一行提示，不影响提交。
+- 播放器探测不变（`paplay → pw-play → aplay → ffplay`）：`ffplay` 什么格式都能放；`paplay`/`pw-play` 能不能放 mp3/ogg 取决于系统的 libsndfile；`aplay` 只吃 wav。
+- **授权自负**：仓库不打包任何第三方音频；你放进来的音效由你负责授权。`./install.sh --doctor` 会显示实际生效的文件。
+
+一次性使用：
 
 ```sh
-export COMMIT_BGM_SOUNDS_DIR=~/my-sounds   # 放 fanfare.wav 和 sad-trombone.wav
+/path/to/commit-bgm/bin/commit-bgm --sound-pack ~/my-sounds play success
 ```
+
+持久安装（写进 `.zshrc` 受管区块的 `COMMIT_BGM_PACK`，卸载时一起消失）：
+
+```sh
+/path/to/commit-bgm/install.sh --sound-pack ~/my-sounds
+```
+
+`COMMIT_BGM_SOUNDS_DIR` 是另一回事：整体替换内置音效目录（连内置 wav 也换掉）。
 
 ## 测试
 

@@ -3,6 +3,7 @@
 #
 #   commit-bgm play success|failure   play a sound (detached, never blocks)
 #   commit-bgm --doctor               report player, volume, sounds, what's missing
+#   commit-bgm --sound-pack DIR play ...   use fanfare.* / sad-trombone.* from DIR
 #
 # This script never fails a commit: unknown arguments, missing players, missing
 # sounds and unreadable files all exit 0 silently.
@@ -10,7 +11,8 @@
 # Environment:
 #   COMMIT_BGM_MUTE=1        never play anything
 #   COMMIT_BGM_VOLUME=0.3    linear gain, 0.0..1.0 (default 0.3)
-#   COMMIT_BGM_SOUNDS_DIR    use another directory with fanfare.wav / sad-trombone.wav
+#   COMMIT_BGM_SOUNDS_DIR    replace the built-in sounds directory wholesale
+#   COMMIT_BGM_PACK          directory with fanfare.* / sad-trombone.* overrides
 #   COMMIT_BGM_PLAYER        force a player (paplay|pw-play|aplay|ffplay or a path)
 
 set -u
@@ -24,6 +26,7 @@ case $SELF in
 *) ROOT=. ;;
 esac
 SOUNDS=${COMMIT_BGM_SOUNDS_DIR:-$ROOT/sounds}
+PACK=${COMMIT_BGM_PACK:-}
 PLAYERS='paplay pw-play aplay ffplay'
 
 is_muted() {
@@ -61,6 +64,32 @@ volume_percent() {
 	else
 		printf '30'
 	fi
+}
+
+# First match for a cue in the sound pack: .wav, then .mp3, then .ogg.
+pack_file() {
+	for _ext in wav mp3 ogg; do
+		if [ -r "$PACK/$1.$_ext" ]; then
+			printf '%s' "$PACK/$1.$_ext"
+			return 0
+		fi
+	done
+	return 1
+}
+
+# Picks the cue's file: sound pack first, built-in synth as the fallback. A set
+# pack that lacks the cue gets one warning on stderr; playback still happens.
+resolve_sound() {
+	_base=$1
+	if [ -n "$PACK" ]; then
+		if pack_file "$_base"; then
+			return 0
+		fi
+		printf 'commit-bgm: %s.{wav,mp3,ogg} not found in %s; using built-in %s.wav\n' \
+			"$_base" "$PACK" "$_base" >&2
+	fi
+	printf '%s' "$SOUNDS/$_base.wav"
+	return 0
 }
 
 find_player() {
@@ -136,12 +165,12 @@ PY
 play() {
 	_kind=$1
 	case $_kind in
-	success) _name=fanfare.wav ;;
-	failure) _name=sad-trombone.wav ;;
+	success) _base=fanfare ;;
+	failure) _base=sad-trombone ;;
 	*) return 0 ;;
 	esac
 	is_muted && return 0
-	_file=$SOUNDS/$_name
+	_file=$(resolve_sound "$_base") || return 0
 	[ -r "$_file" ] || return 0
 	_player=$(find_player) || return 0
 	[ -n "$_player" ] || return 0
@@ -164,20 +193,39 @@ doctor() {
 	else
 		printf '  mute    off\n'
 	fi
-	for _name in fanfare.wav sad-trombone.wav; do
-		if [ -r "$SOUNDS/$_name" ]; then
+	if [ -n "$PACK" ]; then
+		if [ -d "$PACK" ]; then
+			printf '  pack    %s\n' "$PACK"
+		else
+			printf '  pack    %s (MISSING directory)\n' "$PACK"
+		fi
+		for _base in fanfare sad-trombone; do
+			if _hit=$(pack_file "$_base"); then
+				printf '          %s\n' "${_hit#"$PACK"/}"
+			else
+				printf '          %s.{wav,mp3,ogg} missing — using built-in\n' "$_base"
+			fi
+		done
+	fi
+	for _base in fanfare sad-trombone; do
+		if _hit=$(pack_file "$_base"); then
+			_file=$_hit
+		else
+			_file=$SOUNDS/$_base.wav
+		fi
+		if [ -r "$_file" ]; then
 			_secs=
 			if command -v ffprobe >/dev/null 2>&1; then
 				_secs=$(ffprobe -v error -show_entries format=duration -of default=nw=1:nk=1 \
-					"$SOUNDS/$_name" 2>/dev/null)
+					"$_file" 2>/dev/null)
 			fi
 			if [ -n "$_secs" ]; then
-				printf '  sound   %s  %ss\n' "$_name" "$_secs"
+				printf '  sound   %-13s %s  %ss\n' "$_base" "${_file#"$ROOT"/}" "$_secs"
 			else
-				printf '  sound   %s  ok\n' "$_name"
+				printf '  sound   %-13s %s\n' "$_base" "${_file#"$ROOT"/}"
 			fi
 		else
-			printf '  sound   %s  MISSING — run: python3 tools/gen-sounds.py\n' "$_name"
+			printf '  sound   %-13s MISSING — run: python3 tools/gen-sounds.py\n' "$_base"
 		fi
 	done
 	printf '  tried   %s\n' "$PLAYERS"
@@ -201,33 +249,56 @@ commit-bgm — victory fanfare when a commit lands, sad trombone when it doesn't
   commit-bgm play success|failure   play a sound (detached, never blocks)
   commit-bgm --doctor               report player, volume, sounds, what's missing
   commit-bgm --volume 0.6 play ...  one-shot volume override
+  commit-bgm --sound-pack DIR play ...
+                                   fanfare.* / sad-trombone.* from DIR (wav|mp3|ogg)
 
 Environment:
   COMMIT_BGM_MUTE=1        never play anything
   COMMIT_BGM_VOLUME=0.3    linear gain, 0.0..1.0 (default 0.3)
-  COMMIT_BGM_SOUNDS_DIR    use another directory with fanfare.wav / sad-trombone.wav
+  COMMIT_BGM_SOUNDS_DIR    replace the built-in sounds directory wholesale
+  COMMIT_BGM_PACK          directory with fanfare.* / sad-trombone.* overrides
   COMMIT_BGM_PLAYER        force a player (paplay|pw-play|aplay|ffplay or a path)
 EOF
 }
 
-COMMAND=${1:-}
-[ $# -gt 0 ] && shift
-case $COMMAND in
-play) play "${1:-}" ;;
-_emit) emit "$@" ;;
---doctor | doctor) doctor ;;
---volume)
-	if [ -n "${1:-}" ]; then
-		COMMIT_BGM_VOLUME=$1
-		export COMMIT_BGM_VOLUME
-		shift
-	fi
-	if [ "${1:-}" = play ]; then
+while [ $# -gt 0 ]; do
+	case $1 in
+	play)
 		shift
 		play "${1:-}"
-	fi
-	;;
---help | -h) usage ;;
-*) : ;;
-esac
+		exit 0
+		;;
+	_emit)
+		shift
+		emit "$@"
+		exit 0
+		;;
+	--doctor | doctor)
+		doctor
+		exit 0
+		;;
+	--volume)
+		if [ -n "${2:-}" ]; then
+			COMMIT_BGM_VOLUME=$2
+			export COMMIT_BGM_VOLUME
+			shift 2
+		else
+			shift
+		fi
+		;;
+	--sound-pack)
+		if [ -n "${2:-}" ]; then
+			PACK=$2
+			shift 2
+		else
+			shift
+		fi
+		;;
+	--help | -h)
+		usage
+		exit 0
+		;;
+	*) shift ;;
+	esac
+done
 exit 0
