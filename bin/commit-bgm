@@ -1,0 +1,304 @@
+#!/bin/sh
+# commit-bgm — victory fanfare when a commit lands, sad trombone when it doesn't.
+#
+#   commit-bgm play success|failure   play a sound (detached, never blocks)
+#   commit-bgm --doctor               report player, volume, sounds, what's missing
+#   commit-bgm --sound-pack DIR play ...   use fanfare.* / sad-trombone.* from DIR
+#
+# This script never fails a commit: unknown arguments, missing players, missing
+# sounds and unreadable files all exit 0 silently.
+#
+# Environment:
+#   COMMIT_BGM_MUTE=1        never play anything
+#   COMMIT_BGM_VOLUME=0.3    linear gain, 0.0..1.0 (default 0.3)
+#   COMMIT_BGM_SOUNDS_DIR    replace the built-in sounds directory wholesale
+#   COMMIT_BGM_PACK          directory with fanfare.* / sad-trombone.* overrides
+#   COMMIT_BGM_PLAYER        force a player (paplay|pw-play|aplay|ffplay or a path)
+
+set -u
+
+SELF=$0
+if command -v readlink >/dev/null 2>&1; then
+	SELF=$(readlink -f -- "$SELF" 2>/dev/null || printf '%s' "$SELF")
+fi
+case $SELF in
+*/*) ROOT=$(CDPATH= cd -- "$(dirname -- "$SELF")/.." 2>/dev/null && pwd) || ROOT=. ;;
+*) ROOT=. ;;
+esac
+SOUNDS=${COMMIT_BGM_SOUNDS_DIR:-$ROOT/sounds}
+PACK=${COMMIT_BGM_PACK:-}
+PLAYERS='paplay pw-play aplay ffplay'
+
+is_muted() {
+	case ${COMMIT_BGM_MUTE:-} in
+	1 | [Tt][Rr][Uu][Ee] | [Yy][Ee][Ss]) return 0 ;;
+	*) return 1 ;;
+	esac
+}
+
+# Prints "0.3000"; clamps to 0..1, falls back to 0.3 for junk input.
+volume_linear() {
+	_v=${COMMIT_BGM_VOLUME:-0.3}
+	case $_v in
+	'' | *[!0-9.]* | *.*.*) _v=0.3 ;;
+	esac
+	if command -v awk >/dev/null 2>&1; then
+		_v=$(awk -v v="$_v" 'BEGIN { if (v < 0) v = 0; if (v > 1) v = 1; printf "%.4f", v }')
+	fi
+	printf '%s' "$_v"
+}
+
+# Rounds volume*65536 for paplay's 0..65536 scale.
+volume_paplay() {
+	if command -v awk >/dev/null 2>&1; then
+		awk -v v="$(volume_linear)" 'BEGIN { printf "%d", v * 65536 + 0.5 }'
+	else
+		printf '19661'
+	fi
+}
+
+# Rounds volume*100 for ffplay's 0..100 scale.
+volume_percent() {
+	if command -v awk >/dev/null 2>&1; then
+		awk -v v="$(volume_linear)" 'BEGIN { printf "%d", v * 100 + 0.5 }'
+	else
+		printf '30'
+	fi
+}
+
+# First match for a cue in the sound pack: .wav, then .mp3, then .ogg.
+pack_file() {
+	for _ext in wav mp3 ogg; do
+		if [ -r "$PACK/$1.$_ext" ]; then
+			printf '%s' "$PACK/$1.$_ext"
+			return 0
+		fi
+	done
+	return 1
+}
+
+# Picks the cue's file: sound pack first, built-in synth as the fallback. A set
+# pack that lacks the cue gets one warning on stderr; playback still happens.
+resolve_sound() {
+	_base=$1
+	if [ -n "$PACK" ]; then
+		if pack_file "$_base"; then
+			return 0
+		fi
+		printf 'commit-bgm: %s.{wav,mp3,ogg} not found in %s; using built-in %s.wav\n' \
+			"$_base" "$PACK" "$_base" >&2
+	fi
+	printf '%s' "$SOUNDS/$_base.wav"
+	return 0
+}
+
+find_player() {
+	if [ -n "${COMMIT_BGM_PLAYER:-}" ]; then
+		printf '%s' "$COMMIT_BGM_PLAYER"
+		return 0
+	fi
+	for _candidate in $PLAYERS; do
+		if command -v "$_candidate" >/dev/null 2>&1; then
+			printf '%s' "$_candidate"
+			return 0
+		fi
+	done
+	return 1
+}
+
+# Runs the player in its own session with no tty, so a slow or hung player can
+# never delay or block the shell that called us.
+detach() {
+	if command -v setsid >/dev/null 2>&1; then
+		setsid -f "$SELF" _emit "$@" </dev/null >/dev/null 2>&1
+	else
+		("$SELF" _emit "$@" </dev/null >/dev/null 2>&1 &)
+	fi
+	return 0
+}
+
+# Synchronous worker used by detach(); not meant to be called by hand.
+emit() {
+	_player=$1
+	_file=$2
+	shift 2
+	case ${_player##*/} in
+	paplay) paplay --volume="$(volume_paplay)" "$_file" ;;
+	pw-play) pw-play --volume="$(volume_linear)" "$_file" ;;
+	ffplay) ffplay -nodisp -autoexit -loglevel quiet -volume "$(volume_percent)" "$_file" ;;
+	aplay)
+		# aplay has no gain flag, so pre-scale a temporary copy when python3 is around
+		if command -v python3 >/dev/null 2>&1; then
+			_tmp=$(mktemp 2>/dev/null) || _tmp=
+			if [ -n "$_tmp" ] && python3 - "$_file" "$(volume_linear)" "$_tmp" <<'PY'
+import sys, wave
+from array import array
+
+src, volume, dst = sys.argv[1], float(sys.argv[2]), sys.argv[3]
+with wave.open(src, "rb") as reader:
+    params, frames = reader.getparams(), reader.readframes(reader.getnframes())
+samples = array("h")
+samples.frombytes(frames)
+if sys.byteorder == "big":
+    samples.byteswap()
+for i, value in enumerate(samples):
+    samples[i] = int(value * volume)
+if sys.byteorder == "big":
+    samples.byteswap()
+with wave.open(dst, "wb") as writer:
+    writer.setparams(params)
+    writer.writeframes(samples.tobytes())
+PY
+			then
+				aplay -q "$_tmp"
+				rm -f "$_tmp"
+				return 0
+			fi
+			[ -n "$_tmp" ] && rm -f "$_tmp"
+		fi
+		aplay -q "$_file" || true
+		;;
+	*) "$_player" "$_file" || true ;;
+	esac
+}
+
+play() {
+	_kind=$1
+	case $_kind in
+	success) _base=fanfare ;;
+	failure) _base=sad-trombone ;;
+	*) return 0 ;;
+	esac
+	is_muted && return 0
+	_file=$(resolve_sound "$_base") || return 0
+	[ -r "$_file" ] || return 0
+	_player=$(find_player) || return 0
+	[ -n "$_player" ] || return 0
+	detach "$_player" "$_file"
+	return 0
+}
+
+doctor() {
+	_linear=$(volume_linear)
+	printf 'commit-bgm doctor\n'
+	printf '  home    %s\n' "$ROOT"
+	if _player=$(find_player); then
+		printf '  player  %s\n' "$_player"
+	else
+		printf '  player  MISSING — commits will stay silent\n'
+	fi
+	printf '  volume  %s (%s%%)\n' "$_linear" "$(volume_percent)"
+	if is_muted; then
+		printf '  mute    on (COMMIT_BGM_MUTE)\n'
+	else
+		printf '  mute    off\n'
+	fi
+	if [ -n "$PACK" ]; then
+		if [ -d "$PACK" ]; then
+			printf '  pack    %s\n' "$PACK"
+		else
+			printf '  pack    %s (MISSING directory)\n' "$PACK"
+		fi
+		for _base in fanfare sad-trombone; do
+			if _hit=$(pack_file "$_base"); then
+				printf '          %s\n' "${_hit#"$PACK"/}"
+			else
+				printf '          %s.{wav,mp3,ogg} missing — using built-in\n' "$_base"
+			fi
+		done
+	fi
+	for _base in fanfare sad-trombone; do
+		if _hit=$(pack_file "$_base"); then
+			_file=$_hit
+		else
+			_file=$SOUNDS/$_base.wav
+		fi
+		if [ -r "$_file" ]; then
+			_secs=
+			if command -v ffprobe >/dev/null 2>&1; then
+				_secs=$(ffprobe -v error -show_entries format=duration -of default=nw=1:nk=1 \
+					"$_file" 2>/dev/null)
+			fi
+			if [ -n "$_secs" ]; then
+				printf '  sound   %-13s %s  %ss\n' "$_base" "${_file#"$ROOT"/}" "$_secs"
+			else
+				printf '  sound   %-13s %s\n' "$_base" "${_file#"$ROOT"/}"
+			fi
+		else
+			printf '  sound   %-13s MISSING — run: python3 tools/gen-sounds.py\n' "$_base"
+		fi
+	done
+	printf '  tried   %s\n' "$PLAYERS"
+	if command -v paplay >/dev/null 2>&1 || command -v pw-play >/dev/null 2>&1 ||
+		command -v aplay >/dev/null 2>&1 || command -v ffplay >/dev/null 2>&1; then
+		printf '  status  a player is available\n'
+	else
+		printf '  status  no player found; install one of:\n'
+		printf '            pulseaudio-utils (paplay)\n'
+		printf '            pipewire-bin     (pw-play)\n'
+		printf '            alsa-utils       (aplay)\n'
+		printf '            ffmpeg           (ffplay)\n'
+	fi
+	return 0
+}
+
+usage() {
+	cat <<'EOF'
+commit-bgm — victory fanfare when a commit lands, sad trombone when it doesn't.
+
+  commit-bgm play success|failure   play a sound (detached, never blocks)
+  commit-bgm --doctor               report player, volume, sounds, what's missing
+  commit-bgm --volume 0.6 play ...  one-shot volume override
+  commit-bgm --sound-pack DIR play ...
+                                   fanfare.* / sad-trombone.* from DIR (wav|mp3|ogg)
+
+Environment:
+  COMMIT_BGM_MUTE=1        never play anything
+  COMMIT_BGM_VOLUME=0.3    linear gain, 0.0..1.0 (default 0.3)
+  COMMIT_BGM_SOUNDS_DIR    replace the built-in sounds directory wholesale
+  COMMIT_BGM_PACK          directory with fanfare.* / sad-trombone.* overrides
+  COMMIT_BGM_PLAYER        force a player (paplay|pw-play|aplay|ffplay or a path)
+EOF
+}
+
+while [ $# -gt 0 ]; do
+	case $1 in
+	play)
+		shift
+		play "${1:-}"
+		exit 0
+		;;
+	_emit)
+		shift
+		emit "$@"
+		exit 0
+		;;
+	--doctor | doctor)
+		doctor
+		exit 0
+		;;
+	--volume)
+		if [ -n "${2:-}" ]; then
+			COMMIT_BGM_VOLUME=$2
+			export COMMIT_BGM_VOLUME
+			shift 2
+		else
+			shift
+		fi
+		;;
+	--sound-pack)
+		if [ -n "${2:-}" ]; then
+			PACK=$2
+			shift 2
+		else
+			shift
+		fi
+		;;
+	--help | -h)
+		usage
+		exit 0
+		;;
+	*) shift ;;
+	esac
+done
+exit 0
