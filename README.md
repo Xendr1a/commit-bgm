@@ -4,7 +4,7 @@
 
 Plays a victory fanfare when `git commit` succeeds and a sad trombone when it fails.
 
-8-bit clips, 1.8 seconds at most, 30% volume by default, played asynchronously — commits are never slowed down and never fail because of sound.
+8-bit clips, 1.8 seconds at most, 30% volume by default (`COMMIT_BGM_VOLUME`), played asynchronously — commits are never slowed down and never fail because of sound.
 
 ## Install
 
